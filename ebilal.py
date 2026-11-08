@@ -96,26 +96,54 @@ class AlsaMixer:
 
     On the Pi, /etc/asound.conf provides a softvol "PCM" control on card 0. Its
     steps are spaced evenly in decibels, so each button press sounds like a
-    real change, and it applies instantly with no stream restart. When no such
-    control exists, the player falls back to an ffmpeg gain (which needs a
-    restart to change).
+    real change, and it applies instantly with no stream restart.
+
+    softvol creates a plain (non-"Playback Volume") control, which amixer's
+    simple `sset` cannot drive, so this writes it with `cset`. The control can
+    also be locked by another process (seen with a boot-time `aplay` silence
+    service); availability is therefore proven with a real write, and eBilal
+    falls back to an ffmpeg gain when it fails.
     """
 
     def __init__(self, control="PCM", runner=subprocess.run):
         self.control = control
         self.run = runner
-        self.available = bool(control) and self._amixer("sget", control) is not None
+        self.reason = ""
+        self.available = False
+        if not control:
+            self.reason = "disabled in settings"
+            return
+        r = self._amixer("cget", "name=%s" % control)
+        if r is None:
+            self.reason = "no '%s' control" % control
+            return
+        current = self._current(r.stdout)
+        probe = self._amixer("-q", "cset", "name=%s" % control, current if current else "100%")
+        if probe is None:
+            self.reason = "'%s' control is locked or read-only" % control
+            return
+        self.available = True
+
+    @staticmethod
+    def _current(text):
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith(": values="):
+                return line.split("=", 1)[1]
+        return ""
 
     def _amixer(self, *args):
         try:
-            r = self.run(["amixer", "-q" if args[0] == "sset" else "-M", *args],
-                         capture_output=True, text=True, timeout=5)
+            r = self.run(["amixer", *args], capture_output=True, text=True, timeout=5)
             return r if r.returncode == 0 else None
         except (OSError, subprocess.SubprocessError):
             return None
 
     def set(self, volume):
-        return self._amixer("sset", self.control, "%d%%" % volume) is not None
+        ok = self._amixer("-q", "cset", "name=%s" % self.control, "%d%%" % volume) is not None
+        if not ok:
+            logger.warning("Could not set ALSA '%s' volume (control locked?)", self.control)
+        return ok
 
 
 def perceptual_gain(volume):
@@ -152,7 +180,7 @@ class LivemasjidClient:
             self.mixer.set(self.volume)
             logger.info("Volume via ALSA mixer '%s'", self.mixer.control)
         else:
-            logger.info("No ALSA mixer control; volume via player gain")
+            logger.info("Volume via player gain (%s)", self.mixer.reason)
 
     def load_config(self, reload = False):
         logger.debug("reloading config file")

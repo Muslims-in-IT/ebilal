@@ -174,3 +174,36 @@ def test_hardware_api_when_not_enabled(client):
     d = client.get("/hardware").json()
     assert d["active"] is False and "classic" in d["schemes"]
     assert client.post("/hardware", json={"led_scheme": "ocean"}).status_code == 409
+
+
+class FakeRun:
+    """Stands in for subprocess.run(['amixer', ...])."""
+    def __init__(self, locked=False, missing=False):
+        self.locked, self.missing, self.calls = locked, missing, []
+
+    def __call__(self, cmd, **kw):
+        import subprocess as sp
+        self.calls.append(cmd)
+        if self.missing:
+            return sp.CompletedProcess(cmd, 1, "", "Cannot find the given element")
+        if "cset" in cmd and self.locked:
+            return sp.CompletedProcess(cmd, 1, "", "Operation not permitted")
+        return sp.CompletedProcess(cmd, 0, "  ; type=INTEGER\n  : values=200,200\n", "")
+
+
+def test_mixer_available_uses_cset_and_probes_write(app_mod):
+    run = FakeRun()
+    m = app_mod.AlsaMixer("PCM", runner=run)
+    assert m.available and m.set(57)
+    assert run.calls[-1] == ["amixer", "-q", "cset", "name=PCM", "57%"]
+    assert ["amixer", "-q", "cset", "name=PCM", "200,200"] in run.calls   # write probe keeps level
+
+
+def test_mixer_locked_falls_back(app_mod):
+    m = app_mod.AlsaMixer("PCM", runner=FakeRun(locked=True))
+    assert not m.available and "locked" in m.reason
+
+
+def test_mixer_missing_or_disabled(app_mod):
+    assert not app_mod.AlsaMixer("PCM", runner=FakeRun(missing=True)).available
+    assert app_mod.AlsaMixer("", runner=FakeRun()).reason == "disabled in settings"
