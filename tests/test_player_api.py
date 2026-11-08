@@ -207,3 +207,52 @@ def test_mixer_locked_falls_back(app_mod):
 def test_mixer_missing_or_disabled(app_mod):
     assert not app_mod.AlsaMixer("PCM", runner=FakeRun(missing=True)).available
     assert app_mod.AlsaMixer("", runner=FakeRun()).reason == "disabled in settings"
+
+
+class FakeProc:
+    def __init__(self, code=1):
+        self.code = code
+    def wait(self, timeout=None):
+        return self.code
+    def poll(self):
+        return self.code
+
+
+def test_watchdog_restarts_a_live_stream(app_mod, monkeypatch):
+    p = app_mod.livemasjid
+    p.RESTART_DELAY = 0
+    p._restarts = []
+    p.mounts["activestream"] = "started"
+    played = []
+    monkeypatch.setattr(p, "playmount", lambda m: played.append(m))
+    proc = FakeProc()
+    p.process = proc
+    p._watch(proc, "activestream")
+    assert played == ["activestream"]
+
+
+def test_watchdog_leaves_deliberate_stop_alone(app_mod, monkeypatch):
+    p = app_mod.livemasjid
+    p.RESTART_DELAY = 0
+    played = []
+    monkeypatch.setattr(p, "playmount", lambda m: played.append(m))
+    proc = FakeProc()
+    p.process = None                     # stop() already cleared it
+    p._watch(proc, "activestream")
+    assert played == []
+
+
+def test_watchdog_gives_up_on_offline_or_flapping(app_mod, monkeypatch):
+    p = app_mod.livemasjid
+    p.RESTART_DELAY = 0
+    played = []
+    monkeypatch.setattr(p, "playmount", lambda m: played.append(m))
+    p.mounts["gone"] = "stopped"
+    proc = FakeProc(); p.process = proc
+    p._watch(proc, "gone")
+    p.mounts["flappy"] = "started"
+    p._restarts = []
+    for _ in range(8):
+        proc = FakeProc(); p.process = proc
+        p._watch(proc, "flappy")
+    assert played == ["flappy"] * p.MAX_RESTARTS

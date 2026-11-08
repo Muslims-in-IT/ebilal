@@ -298,7 +298,12 @@ class LivemasjidClient:
         from pimoroni import VuMeter
         graph = ("[0:a]asplit=2[a][v];[a]volume=%.4f[o];"
                  "[v]aresample=%d,aformat=sample_fmts=s16:channel_layouts=stereo[m]" % (gain, VuMeter.RATE))
-        return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", url,
+        return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                # live streams glitch (chained Ogg joins, network blips): drop bad
+                # packets and reconnect instead of exiting
+                "-fflags", "+discardcorrupt", "-err_detect", "ignore_err",
+                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                "-i", url,
                 "-filter_complex", graph,
                 "-map", "[o]", "-f", "alsa", "default",
                 "-map", "[m]", "-f", "s16le", "pipe:1"]
@@ -312,6 +317,32 @@ class LivemasjidClient:
                                         stdout=subprocess.PIPE if tap else None)
         if tap:
             self.vu_sink(self.process.stdout)
+        threading.Thread(target=self._watch, args=(self.process, self.playing),
+                         name="player-watchdog", daemon=True).start()
+
+    RESTART_DELAY = 3       # seconds before relaunching a player that died
+    MAX_RESTARTS = 5        # within RESTART_WINDOW, then give up
+    RESTART_WINDOW = 600
+
+    def _watch(self, process, mount):
+        """Relaunch the player if it exits by itself while its stream is still
+        live (decoder hiccup, network drop). A deliberate stop or a newer stream
+        replaces self.process, so those are left alone."""
+        code = process.wait()
+        if process is not self.process or not mount:
+            return
+        now = time.monotonic()
+        self._restarts = [t for t in getattr(self, "_restarts", []) if now - t < self.RESTART_WINDOW]
+        live = "started" in self.mounts.get(mount, "started")
+        if not live or len(self._restarts) >= self.MAX_RESTARTS:
+            logger.warning("Player for %s exited (code %s); not restarting (%s)", mount, code,
+                           "stream offline" if not live else "too many restarts")
+            return
+        self._restarts.append(now)
+        logger.warning("Player for %s exited (code %s); restarting in %ss", mount, code, self.RESTART_DELAY)
+        time.sleep(self.RESTART_DELAY)
+        if process is self.process:          # nobody stopped or switched meanwhile
+            self.playmount(mount)
 
     def stop(self):
         logger.debug("stopping media player")
