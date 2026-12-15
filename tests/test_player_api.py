@@ -132,3 +132,127 @@ def test_stopped_message_for_other_mount_does_not_silence_player(app_mod, monkey
         payload = b"stopped"
     p.on_message(None, None, Msg)
     assert stops == []
+
+
+def test_perceptual_gain_curve(app_mod):
+    g = app_mod.perceptual_gain
+    assert g(0) == 0.0 and abs(g(100) - 1.0) < 1e-9
+    assert abs(g(50) - 0.1) < 1e-3          # -20 dB, clearly quieter than linear 0.5
+
+
+def test_mixer_used_live_without_restart(app_mod, monkeypatch):
+    p = app_mod.livemasjid
+    calls = []
+
+    class FakeMixer:
+        available = True
+        control = "PCM"
+        def set(self, v):
+            calls.append(v)
+            return True
+
+    p.mixer = FakeMixer()
+    restarts = []
+    monkeypatch.setattr(p, "playurl", lambda url: restarts.append(url))
+    p.state["status"] = "playing"; p.current_url = "http://x/a"
+    p.set_volume(40)
+    p.nudge_volume(+5)
+    assert calls == [40, 45] and restarts == []
+
+
+def test_player_command_with_and_without_vu_tap(app_mod):
+    p = app_mod.livemasjid
+    p.vu_sink = None
+    assert p.player_command("http://x/a")[0] == "ffplay"
+    p.vu_sink = lambda pipe: None
+    cmd = p.player_command("http://x/a")
+    assert cmd[0] == "ffmpeg" and "pipe:1" in cmd and "alsa" in cmd
+    p.vu_sink = None
+
+
+def test_hardware_api_when_not_enabled(client):
+    d = client.get("/hardware").json()
+    assert d["active"] is False and "classic" in d["schemes"]
+    assert client.post("/hardware", json={"led_scheme": "ocean"}).status_code == 409
+
+
+class FakeRun:
+    """Stands in for subprocess.run(['amixer', ...])."""
+    def __init__(self, locked=False, missing=False):
+        self.locked, self.missing, self.calls = locked, missing, []
+
+    def __call__(self, cmd, **kw):
+        import subprocess as sp
+        self.calls.append(cmd)
+        if self.missing:
+            return sp.CompletedProcess(cmd, 1, "", "Cannot find the given element")
+        if "cset" in cmd and self.locked:
+            return sp.CompletedProcess(cmd, 1, "", "Operation not permitted")
+        return sp.CompletedProcess(cmd, 0, "  ; type=INTEGER\n  : values=200,200\n", "")
+
+
+def test_mixer_available_uses_cset_and_probes_write(app_mod):
+    run = FakeRun()
+    m = app_mod.AlsaMixer("PCM", runner=run)
+    assert m.available and m.set(57)
+    assert run.calls[-1] == ["amixer", "-q", "cset", "name=PCM", "57%"]
+    assert ["amixer", "-q", "cset", "name=PCM", "200,200"] in run.calls   # write probe keeps level
+
+
+def test_mixer_locked_falls_back(app_mod):
+    m = app_mod.AlsaMixer("PCM", runner=FakeRun(locked=True))
+    assert not m.available and "locked" in m.reason
+
+
+def test_mixer_missing_or_disabled(app_mod):
+    assert not app_mod.AlsaMixer("PCM", runner=FakeRun(missing=True)).available
+    assert app_mod.AlsaMixer("", runner=FakeRun()).reason == "disabled in settings"
+
+
+class FakeProc:
+    def __init__(self, code=1):
+        self.code = code
+    def wait(self, timeout=None):
+        return self.code
+    def poll(self):
+        return self.code
+
+
+def test_watchdog_restarts_a_live_stream(app_mod, monkeypatch):
+    p = app_mod.livemasjid
+    p.RESTART_DELAY = 0
+    p._restarts = []
+    p.mounts["activestream"] = "started"
+    played = []
+    monkeypatch.setattr(p, "playmount", lambda m: played.append(m))
+    proc = FakeProc()
+    p.process = proc
+    p._watch(proc, "activestream")
+    assert played == ["activestream"]
+
+
+def test_watchdog_leaves_deliberate_stop_alone(app_mod, monkeypatch):
+    p = app_mod.livemasjid
+    p.RESTART_DELAY = 0
+    played = []
+    monkeypatch.setattr(p, "playmount", lambda m: played.append(m))
+    proc = FakeProc()
+    p.process = None                     # stop() already cleared it
+    p._watch(proc, "activestream")
+    assert played == []
+
+
+def test_watchdog_gives_up_on_offline_or_flapping(app_mod, monkeypatch):
+    p = app_mod.livemasjid
+    p.RESTART_DELAY = 0
+    played = []
+    monkeypatch.setattr(p, "playmount", lambda m: played.append(m))
+    p.mounts["gone"] = "stopped"
+    proc = FakeProc(); p.process = proc
+    p._watch(proc, "gone")
+    p.mounts["flappy"] = "started"
+    p._restarts = []
+    for _ in range(8):
+        proc = FakeProc(); p.process = proc
+        p._watch(proc, "flappy")
+    assert played == ["flappy"] * p.MAX_RESTARTS
