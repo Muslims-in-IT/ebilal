@@ -271,6 +271,36 @@ def test_vu_reads_pipe_draws_and_clears_at_end():
     assert leds.frames[-1] == (0, 0)
 
 
+def test_vu_bottom_led_stays_lit_in_silence_and_goes_out_when_stream_ends():
+    leds = RecordingLeds()
+    vu = pm.VuMeter(leds, threading_lock())
+    r, w = os.pipe()
+    vu.attach(os.fdopen(r, "rb"))
+    os.write(w, bytes(4 * (pm.VuMeter.RATE // pm.VuMeter.FPS) * 3))   # digital silence
+    time.sleep(0.3)
+    assert leds.frames and set(leds.frames) == {(1, 1)}                # pilot only, no flicker
+    os.close(w)                                                         # stream ends
+    time.sleep(0.2)
+    assert leds.frames[-1] == (0, 0)
+
+
+def test_vu_restores_bottom_led_after_button_feedback():
+    leds = RecordingLeds()
+    state = {"busy": True}
+    vu = pm.VuMeter(leds, threading_lock(), busy=lambda: state["busy"])
+    r, w = os.pipe()
+    vu.attach(os.fdopen(r, "rb"))
+    silence = bytes(4 * (pm.VuMeter.RATE // pm.VuMeter.FPS))
+    os.write(w, silence)
+    time.sleep(0.2)
+    assert leds.frames == []                                            # feedback owns the LEDs
+    state["busy"] = False
+    os.write(w, silence)
+    time.sleep(0.2)
+    os.close(w)
+    assert (1, 1) in leds.frames
+
+
 def test_vu_stays_quiet_while_busy():
     leds = RecordingLeds()
     vu = pm.VuMeter(leds, threading_lock(), busy=lambda: True)

@@ -263,6 +263,7 @@ class VuMeter:
     FLOOR_DB = -40.0       # level shown as zero LEDs
     PEAK_DECAY = 1         # LEDs dropped per frame, so peaks fall smoothly
     BRIGHTNESS = 0.08
+    PILOT = 1              # LEDs per column that stay lit while a stream plays
 
     def __init__(self, leds, lock, busy=lambda: False, scheme=DEFAULT_SCHEME, brightness=None):
         self.leds = leds
@@ -293,17 +294,22 @@ class VuMeter:
     def colour(self, i):
         return SCHEMES.get(self.scheme, SCHEMES[DEFAULT_SCHEME])[i]
 
-    def _draw(self, left, right):
+    def _draw(self, left, right, pilot=None):
+        """Light `left`/`right` LEDs per column. While a stream is playing the
+        bottom LED of each column always stays on (the "playing" pilot), even in
+        silence; pilot=0 lets the final clear switch everything off."""
+        pilot = self.PILOT if pilot is None else pilot
         with self.lock:
             self.leds.clear()
             for channel, lit in ((0, left), (1, right)):
-                for x in range(lit):
+                for x in range(max(lit, pilot)):
                     self.leds.set_pixel(x, *self.colour(x), brightness=self.BRIGHTNESS, channel=channel)
             self.leds.show()
 
     def _run(self, pipe, gen):
         chunk = self.RATE // self.FPS * 4          # frames per tick x 2 channels x 2 bytes
         shown = (0, 0)
+        drawn = None                               # what is on the LEDs now (None: unknown)
         try:
             while True:
                 data = pipe.read(chunk)
@@ -315,10 +321,12 @@ class VuMeter:
                 pcm = array.array("h", data)
                 target = (self.level(pcm[0::2]), self.level(pcm[1::2]))
                 # instant rise, gentle fall
-                new = tuple(max(t, s - self.PEAK_DECAY) for t, s in zip(target, shown))
-                if new != shown and not self.busy():
-                    self._draw(*new)
-                shown = new
+                shown = tuple(max(t, s - self.PEAK_DECAY) for t, s in zip(target, shown))
+                if self.busy():
+                    drawn = None                   # button feedback owns the LEDs; redraw after
+                elif shown != drawn:
+                    self._draw(*shown)
+                    drawn = shown
         except (OSError, ValueError):
             pass
         finally:
@@ -327,7 +335,7 @@ class VuMeter:
             except (OSError, ValueError):
                 pass
             if gen == self._gen and not self.busy():
-                self._draw(0, 0)
+                self._draw(0, 0, pilot=0)
 
 
 # ------------------------------------------------------------------ controls
