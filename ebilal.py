@@ -30,6 +30,14 @@ WEB_DIR = os.path.join(APP_DIR, "ebilal_web")
 # Feeds pinned to the top of the web UI until the user unpins them.
 DEFAULT_PINNED = ["activestream"]  # 24/7 Quraan recitation
 
+# Livemasjid's MQTT broker needs a login. These defaults are placeholders that
+# say who to ask; put the credentials you are given in settings.toml.
+MQTT_USERNAME = "contact"
+MQTT_PASSWORD = "info@livemasjid.com"
+
+# Icecast status: everything live right now (the web UI reads the same feed).
+STATUS_URL = "https://www.livemasjid.com/api/status-json.xsl"
+
 # Log to journald when running under systemd, otherwise to stderr (Docker, dev).
 try:
     from cysystemd.journal import JournaldLogHandler
@@ -154,14 +162,35 @@ def perceptual_gain(volume):
     return 10 ** ((min(100, volume) - 100) * 0.4 / 20)
 
 
+def fetch_live_mounts():
+    """Mount names of every stream currently live, from the Icecast status feed."""
+    req = urllib.request.Request(STATUS_URL, headers={"User-Agent": "ebilal"})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        sources = json.loads(resp.read().decode()).get("icestats", {}).get("source", [])
+    if isinstance(sources, dict):  # Icecast returns an object when only one source
+        sources = [sources]
+    return {s["listenurl"].rsplit("/", 1)[-1] for s in sources if s.get("listenurl")}
+
+
 # LiveMasjid client
 class LivemasjidClient:
     """Livemasjid client Object"""
     VOLUME_COMMIT_DELAY = 0.5  # seconds of button quiet before a volume change is applied
+    LIVE_CACHE = 30            # seconds to reuse the status feed between skip presses
 
     def __init__(self, cfg=None):
         self.cfg = cfg or config
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
+        username = str(self.cfg.get("mqtt_username", MQTT_USERNAME)).strip()
+        password = str(self.cfg.get("mqtt_password", MQTT_PASSWORD)).strip()
+        self.has_login = bool(username and password)
+        if self.has_login:
+            self.client.username_pw_set(username, password)
+        self._sub_lock = threading.RLock()
+        self._subscribed = set()   # mounts we hold a subscription for
+        self._quiet = set()        # just liked: note their retained status, don't autoplay it
+        self._feed_live = set()    # live mounts according to the status feed
+        self._feed_time = None
         self.livestreams = []
         self.mounts = {}
         self.state = {"status":"starting"}
@@ -201,6 +230,7 @@ class LivemasjidClient:
 
         #Stop any playing streams and start any live streams
         if (reload):
+            self.sync_subscriptions()
             self.stop()
             for mount in self.mountToPlay:
                 if (mount in self.livestreams):
@@ -209,26 +239,85 @@ class LivemasjidClient:
 
     def set_mounts(self,mounts):
         self.mountToPlay = mounts
+        self.sync_subscriptions(quiet=True)
+
+    # ---- MQTT subscriptions ----
+    # Livemasjid limits how many subscriptions a user may hold, so subscribe to
+    # exactly the mounts we need, one topic each, and never to a wildcard.
+    def wanted_mounts(self):
+        """The autoplay mounts plus the one selected in the player."""
+        wanted = set()
+        for mount in [*self.mountToPlay, self.playing]:
+            if not mount:
+                continue
+            if any(c in mount for c in "+#/\0"):   # would be a wildcard or another topic
+                logger.warning("Ignoring invalid mount name %r", mount)
+                continue
+            wanted.add(mount)
+        return wanted
+
+    def sync_subscriptions(self, quiet=False):
+        """Bring the broker's subscriptions in line with wanted_mounts()."""
+        with self._sub_lock:
+            wanted = self.wanted_mounts()
+            # We hear nothing more about dropped mounts, so forget their state
+            for mount in [m for m in list(self.mounts) if m not in wanted]:
+                self.mounts.pop(mount, None)
+            self.livestreams = [m for m in self.livestreams if m in wanted]
+            if not self.client.is_connected():
+                return   # on_connect() subscribes
+            old, new = self._subscribed - wanted, wanted - self._subscribed
+            self._quiet -= old
+            if quiet:
+                self._quiet |= new
+            if old:   # first, to stay within the limit
+                self.client.unsubscribe(["mounts/" + m for m in sorted(old)])
+                logger.info("Unsubscribed from %s", ", ".join(sorted(old)))
+            if new:
+                self.client.subscribe([("mounts/" + m, 0) for m in sorted(new)])
+                logger.info("Subscribed to %s", ", ".join(sorted(new)))
+            self._subscribed = wanted
 
     # The callback for when the client receives a CONNACK response from the server.
     def on_connect(self,client, userdata, flags, rc):
+        if rc != 0:
+            logger.error("Livemasjid refused the MQTT connection: %s", mqtt.connack_string(rc))
+            if rc in (4, 5):   # bad username or password, not authorised
+                logger.error("Contact info@livemasjid.com for credentials, then set "
+                             "mqtt_username and mqtt_password in settings.toml")
+            return
         logger.info("Connected with result code "+str(rc))
 
         # Subscribing in on_connect() means that if we lose the connection and
         # reconnect then subscriptions will be renewed.
-        client.subscribe("mounts/#")
+        with self._sub_lock:
+            self._subscribed = set()
+            self._quiet = set()
+            self.sync_subscriptions()
         if self.state.get("status") in ("starting", None):
             self.state["status"] = "connected"
+
+    def on_subscribe(self, client, userdata, mid, granted_qos):
+        if any(q >= 128 for q in granted_qos):
+            logger.error("Livemasjid refused %d of %d subscriptions (over your limit?)",
+                         sum(q >= 128 for q in granted_qos), len(granted_qos))
 
     # The callback for when a PUBLISH message is received from the server.
     def on_message(self,client, userdata, msg):
         logger.debug(msg.topic+" "+str(msg.payload))
         message = msg.topic.split('/')
         mount, payload = message[1], msg.payload.decode()
-        self.mounts[mount] = payload
+        with self._sub_lock:
+            if mount not in self.wanted_mounts():
+                return   # was already on its way when we unsubscribed
+            self.mounts[mount] = payload
+            # Liking a stream that is already live must not interrupt what is playing
+            quiet = mount in self._quiet and msg.retain
+            self._quiet.discard(mount)
         if mount in self.mountToPlay:
             if "started" in payload:
-                self.playmount(mount)
+                if not quiet:
+                    self.playmount(mount)
                 if mount not in self.livestreams:
                     self.livestreams.append(mount)
             elif "stopped" in payload:
@@ -240,13 +329,26 @@ class LivemasjidClient:
 
     # ---- what is live, and in what order do the skip buttons walk it ----
     def live_mounts(self):
-        """Every mount MQTT reports as started, minus the .mp3 transcode twins."""
-        live = sorted(m for m, p in self.mounts.items() if "started" in p)
+        """Every live mount, minus the .mp3 transcode twins. MQTT is authoritative
+        for the mounts we subscribe to, the status feed covers all the others."""
+        started = {m for m, p in self.mounts.items() if "started" in p}
+        live = sorted(started | (self._feed_live - set(self.mounts)))
         return [m for m in live if not (m.endswith(".mp3") and m[:-4] in live)]
+
+    def refresh_live(self):
+        now = time.monotonic()
+        if self._feed_time is not None and now - self._feed_time < self.LIVE_CACHE:
+            return
+        try:
+            self._feed_live = fetch_live_mounts()
+            self._feed_time = now
+        except Exception as e:
+            logger.warning("Could not fetch the list of live streams: %s", e)
 
     def playlist(self):
         """Live streams in skip order for the hardware buttons: your autoplay
         (liked) feeds first, in the order you liked them, then everything else."""
+        self.refresh_live()
         live = self.live_mounts()
         liked = [m for m in self.mountToPlay if m in live]
         return liked + [m for m in live if m not in liked]
@@ -284,6 +386,7 @@ class LivemasjidClient:
     def playmount(self,mount):
         logger.debug("Playing mount "+mount)
         self.playing = mount
+        self.sync_subscriptions()   # drops the previous mount's topic
         self.playurl(self.baseURL+mount)
         self.state["status"] = "playing"
         self.state["mount"] = mount
@@ -364,8 +467,15 @@ class LivemasjidClient:
             self.playmount(mount)
 
     def connect(self):
+        # Livemasjid bans clients that connect without a username and password
+        if not self.has_login:
+            logger.error("Not connecting to Livemasjid: mqtt_username or mqtt_password is "
+                         "blank in settings.toml. Contact info@livemasjid.com for credentials")
+            return
+
         self.client.on_connect = self.on_connect
         self.client.on_message = self.on_message
+        self.client.on_subscribe = self.on_subscribe
 
         self.client.connect("livemasjid.com", 1883, 60)
 

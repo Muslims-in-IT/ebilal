@@ -15,11 +15,13 @@
 
 const apiurl = "/api/";
 const casturl = "https://www.livemasjid.com/api/status-json.xsl";
+const directoryurl = "https://www.livemasjid.com/api/get_mount_simple.php";
 
 let favourites = [];
 let pinned = [];
 let livemounts = [];  // Icecast sources: live right now, with names/descriptions
-let knownmounts = {}; // every mount eBilal has heard of over MQTT -> "started"/"stopped"
+let directory = {};   // every Livemasjid mount, live or not -> its name
+let knownmounts = {}; // mounts eBilal follows over MQTT (autoplay + playing) -> "started"/"stopped"
 let reachable = true;
 let state = { status: "starting" };
 let filter = "online"; // "online" | "offline" | "all"
@@ -52,7 +54,7 @@ function renderNowPlaying() {
   const np = $("now-playing");
   if (state.status === "playing" && state.mount) {
     np.hidden = false;
-    $("np-mount").textContent = prettyName(state.mount) || state.mount;
+    $("np-mount").textContent = displayName(state.mount);
   } else {
     np.hidden = true;
   }
@@ -219,6 +221,19 @@ function togglePlay(mount) {
 }
 
 /* ---------- Known mounts (online + offline) ---------- */
+// The full list of masjids. It rarely changes, so it is fetched once per page
+// load; what is live comes from the status feed and MQTT.
+function getDirectory() {
+  return fetch(directoryurl)
+    .then((r) => r.json())
+    .then((obj) => {
+      directory = Object.fromEntries((obj.mounts || []).map((m) => [m.mountname, m.streamname]));
+      renderStations();
+      renderNowPlaying();
+    })
+    .catch((err) => console.log("directory:", err));
+}
+
 function getKnownMounts() {
   return fetch(apiurl + "mounts")
     .then((r) => r.json())
@@ -233,11 +248,6 @@ function getKnownMounts() {
 function mountFromListenUrl(url) {
   const parts = (url || "").split("/");
   return parts[3] || url;
-}
-
-function prettyName(mount) {
-  const m = livemounts.find((x) => mountFromListenUrl(x.listenurl) === mount);
-  return m ? cleanName(m.server_name, mount) : null;
 }
 
 function getLiveStreams() {
@@ -299,12 +309,13 @@ function isOnline(mount) {
 
 function displayName(mount) {
   const m = liveFor(mount);
-  return m ? cleanName(m.server_name, mount) : mount;
+  const name = m ? cleanName(m.server_name, mount) : mount;
+  return name !== mount ? name : cleanName(directory[mount], mount);
 }
 
 // Every mount we know about, without the ".mp3" transcode twins
 function allMounts() {
-  const set = new Set(Object.keys(knownmounts));
+  const set = new Set([...Object.keys(directory), ...Object.keys(knownmounts)]);
   livemounts.forEach((m) => set.add(mountFromListenUrl(m.listenurl)));
   return [...set].filter((m) => !(m.endsWith(".mp3") && set.has(m.slice(0, -4))));
 }
@@ -386,7 +397,9 @@ function renderStations() {
     $("empty-text").textContent = query
       ? `No streams match "${query}".`
       : filter === "offline"
-      ? "Every other stream is live right now."
+      ? Object.keys(directory).length
+        ? "Every other stream is live right now."
+        : "Could not load the list of masjids. Reload the page to try again."
       : "No other live streams right now.";
     return;
   }
@@ -679,6 +692,7 @@ function installApp() {
 
 /* ---------- Init + polling ---------- */
 function init() {
+  getDirectory();
   getLiveStreams();
   getKnownMounts();
   getFavourites();
