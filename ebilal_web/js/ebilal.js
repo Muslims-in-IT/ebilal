@@ -19,7 +19,7 @@ const casturl = "https://www.livemasjid.com/api/status-json.xsl";
 let favourites = [];
 let pinned = [];
 let livemounts = [];  // Icecast sources: live right now, with names/descriptions
-let knownmounts = {}; // every mount eBilal has heard of over MQTT -> "started"/"stopped"
+let knownmounts = {}; // mounts eBilal follows over MQTT (autoplay + playing) -> "started"/"stopped"
 let reachable = true;
 let state = { status: "starting" };
 let filter = "online"; // "online" | "offline" | "all"
@@ -386,7 +386,7 @@ function renderStations() {
     $("empty-text").textContent = query
       ? `No streams match "${query}".`
       : filter === "offline"
-      ? "Every other stream is live right now."
+      ? "Only autoplay and pinned streams are listed while offline. See above."
       : "No other live streams right now.";
     return;
   }

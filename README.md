@@ -56,6 +56,7 @@ Settings live in `/opt/ebilal/settings.toml` (the web UI edits most of them for 
 | Key | Meaning |
 | --- | --- |
 | `server_url` | Base URL of the Icecast server (Livemasjid). |
+| `mqtt_username`, `mqtt_password` | Livemasjid MQTT login. The defaults are placeholders: contact [info@livemasjid.com](mailto:info@livemasjid.com) for credentials. Never leave them blank: Livemasjid bans clients that connect without a login, so eBilal does not connect at all if either is empty. |
 | `mounts` | Autoplay streams: played automatically when they go live. |
 | `pinned` | Streams pinned to the top of the web UI (default: Quraan recitation). |
 | `volume` | Playback volume, 0-100. |
@@ -81,7 +82,7 @@ Base path: `/api` (proxied by nginx), or directly on port `8000`.
 | `POST` | `/player/toggle` | Play/pause (as the hardware button). |
 | `POST` | `/player/next` | Next live stream, autoplay ones first. |
 | `POST` | `/player/prev` | Previous live stream. |
-| `GET` | `/mounts` | All known mounts and their states. |
+| `GET` | `/mounts` | The mounts eBilal follows (autoplay and the one playing) and their states. |
 
 Interactive documentation is served at `/docs`.
 
@@ -98,7 +99,7 @@ Livemasjid MQTT  ──▶  eBilal daemon  ──▶  ffplay (audio out)
                       nginx (:80) ──▶  web interface
 ```
 
-The daemon connects to Livemasjid's MQTT broker and watches for your favourite mounts going live. When one does, it launches `ffplay` to stream it. A FastAPI service exposes control over HTTP, and nginx serves the static web interface while proxying the API.
+The daemon logs in to Livemasjid's MQTT broker and subscribes to one topic per autoplay mount, plus the mount you are playing. Topics are unsubscribed as soon as they are no longer needed, and wildcards are never used, because Livemasjid limits the number of subscriptions per user. When an autoplay mount goes live, it launches `ffplay` to stream it. A FastAPI service exposes control over HTTP, and nginx serves the static web interface while proxying the API.
 
 ## Troubleshooting
 
@@ -108,6 +109,7 @@ The daemon connects to Livemasjid's MQTT broker and watches for your favourite m
 - **Device keeps disappearing from the network** (Pi Zero W): Wi-Fi power saving must be off. Check with `iw wlan0 get power_save`; the installer adds `wifi-powersave-off.service` to keep it off.
 - **pHAT BEAT buttons do nothing**: run the installer with `--pimoroni` and reboot. Check `dtoverlay -l` lists six `gpio-key` entries and `journalctl -u ebilal | grep Buttons` shows it listening. The buttons are read as kernel key events, so `evtest` (or any media-key keyboard) can be used to test them.
 - **Browser says "Not secure"**: do the one-time setup at `http://ebilal.local/trust.html` on that device.
+- **Log says `Livemasjid refused the MQTT connection`**: contact info@livemasjid.com for credentials, set `mqtt_username` and `mqtt_password` in `/opt/ebilal/settings.toml`, then `sudo systemctl restart ebilal.service`.
 - **Nothing auto-plays**: make sure at least one of your `mounts` is actually live, and that the daemon reports `Connected with result code 0` in the logs.
 
 ## License

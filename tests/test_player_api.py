@@ -25,6 +25,7 @@ def app_mod(tmp_path, monkeypatch):
     # (re)import with the temp settings file
     sys.modules.pop("ebilal", None)
     import ebilal
+    monkeypatch.setattr(ebilal, "fetch_live_mounts", lambda: set())   # no network in tests
     yield ebilal
     sys.modules.pop("ebilal", None)
 
@@ -256,3 +257,135 @@ def test_watchdog_gives_up_on_offline_or_flapping(app_mod, monkeypatch):
         proc = FakeProc(); p.process = proc
         p._watch(proc, "flappy")
     assert played == ["flappy"] * p.MAX_RESTARTS
+
+
+class FakeMqtt:
+    """Records subscription changes in the order they are sent."""
+    def __init__(self, connected=True):
+        self.connected, self.calls = connected, []
+
+    def is_connected(self):
+        return self.connected
+
+    def subscribe(self, topics):
+        self.calls.append(("sub", [t for t, _qos in topics]))
+
+    def unsubscribe(self, topics):
+        self.calls.append(("unsub", topics))
+
+
+def message(mount, payload, retain=False):
+    import types
+    return types.SimpleNamespace(topic="mounts/" + mount, payload=payload.encode(), retain=retain)
+
+
+@pytest.fixture()
+def player(app_mod, monkeypatch):
+    p = app_mod.livemasjid
+    p.client = FakeMqtt()
+    p.played = []
+    monkeypatch.setattr(p, "playurl", lambda url: p.played.append(url.rsplit("/", 1)[-1]))
+    return p
+
+
+def test_mqtt_login_defaults_and_settings(app_mod):
+    c = app_mod.livemasjid.client
+    assert (c._username, c._password) == (b"contact", b"info@livemasjid.com")
+    app_mod.config.update(mqtt_username="me", mqtt_password="secret")
+    c = app_mod.LivemasjidClient().client
+    assert (c._username, c._password) == (b"me", b"secret")
+
+
+def test_connect_subscribes_to_each_mount_and_again_after_reconnect(player):
+    player.mountToPlay = ["a", "b"]
+    for _ in range(2):
+        player.on_connect(player.client, None, None, 0)
+    assert player.client.calls == [("sub", ["mounts/a", "mounts/b"])] * 2
+
+
+def test_refused_login_does_not_subscribe(player):
+    player.on_connect(player.client, None, None, 5)
+    assert player.client.calls == [] and player.state["status"] == "starting"
+
+
+def test_changing_mosque_unsubscribes_the_previous_one_first(player):
+    player.mountToPlay = ["fav"]
+    player.on_connect(player.client, None, None, 0)
+    player.playmount("one")
+    player.on_message(None, None, message("one", "started", retain=True))
+    player.client.calls.clear()
+    player.playmount("two")
+    assert player.client.calls == [("unsub", ["mounts/one"]), ("sub", ["mounts/two"])]
+    assert "one" not in player.mounts      # no stale "started" left behind
+    player.client.calls.clear()
+    player.playmount("fav")                # autoplay topics stay subscribed
+    assert player.client.calls == [("unsub", ["mounts/two"])]
+
+
+def test_changing_favourites_updates_subscriptions(player, client):
+    player.on_connect(player.client, None, None, 0)
+    player.client.calls.clear()
+    client.post("/favourites", json={"favourites": ["new"]})
+    assert player.client.calls == [("unsub", ["mounts/greensidemasjid"]), ("sub", ["mounts/new"])]
+
+
+def test_wildcard_mount_names_are_never_subscribed(player):
+    player.set_mounts(["#", "+", "a/#", "", "ok"])
+    player.playmount("#")
+    assert player.client.calls == [("sub", ["mounts/ok"])]
+
+
+def test_changes_while_disconnected_wait_for_connect(player):
+    player.client.connected = False
+    player.set_mounts(["a"])
+    assert player.client.calls == []
+    player.client.connected = True
+    player.on_connect(player.client, None, None, 0)
+    assert player.client.calls == [("sub", ["mounts/a"])]
+
+
+def test_liking_a_live_stream_does_not_interrupt_playback(player):
+    player.on_connect(player.client, None, None, 0)
+    player.set_mounts(["a"])
+    player.on_message(None, None, message("a", "started", retain=True))
+    assert player.played == [] and player.mounts["a"] == "started"
+    player.on_message(None, None, message("a", "started"))    # really goes live later
+    assert player.played == ["a"]
+
+
+def test_retained_status_still_autoplays_at_startup(player):
+    player.mountToPlay = ["a"]
+    player.on_connect(player.client, None, None, 0)
+    player.on_message(None, None, message("a", "started", retain=True))
+    assert player.played == ["a"]
+
+
+def test_late_message_for_unsubscribed_mount_is_ignored(player):
+    player.on_message(None, None, message("gone", "started"))
+    assert "gone" not in player.mounts
+
+
+def test_skip_uses_status_feed_for_unsubscribed_mounts(app_mod, player, monkeypatch):
+    monkeypatch.setattr(app_mod, "fetch_live_mounts", lambda: {"x", "x.mp3", "fav", "y"})
+    player.mountToPlay = ["fav"]
+    player.mounts["fav"] = "stopped"       # MQTT is fresher than the feed
+    assert player.playlist() == ["x", "y"]
+
+
+def test_skip_survives_status_feed_failure(app_mod, player, monkeypatch):
+    def boom():
+        raise OSError("offline")
+    monkeypatch.setattr(app_mod, "fetch_live_mounts", boom)
+    player.mounts["fav"] = "started"
+    assert player.playlist() == ["fav"]
+
+
+@pytest.mark.parametrize("login", [{"mqtt_username": ""}, {"mqtt_password": ""}, {"mqtt_password": "  "}])
+def test_never_connects_without_a_login(app_mod, monkeypatch, login):
+    app_mod.config.update(**login)
+    p = app_mod.LivemasjidClient()
+    attempts = []
+    monkeypatch.setattr(p.client, "connect", lambda *a: attempts.append(a))
+    monkeypatch.setattr(p.client, "loop_start", lambda: attempts.append("loop"))
+    p.connect()
+    assert attempts == []
